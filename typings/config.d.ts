@@ -5,6 +5,7 @@
  */
 export declare const config: {
     contentStore: {
+        backwardCompatibility: boolean;
         collection: {
             asset: string;
             entry: string;
@@ -26,10 +27,10 @@ export declare const config: {
         };
         limit: number;
         locale: string;
+        maxLimit: number;
         options: {
             connectTimeoutMS: number;
             noDelay: boolean;
-            useNewUrlParser: boolean;
         };
         projections: {
             _content_type_uid: number;

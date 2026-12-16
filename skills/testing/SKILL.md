@@ -15,7 +15,7 @@ description: Jest + ts-jest for DataSync MongoDB SDK — real MongoDB integratio
 
 ### Commands
 
-- **`npm test`** — runs **`jest`** only (`package.json`). **No `pretest`** — run **`npm run build-ts`** or **`npm run compile`** first if `dist/` / imports require it.
+- **`npm test`** — runs Jest only, with `--experimental-vm-modules` (`package.json`). Driver 7 needs the flag, so do not call `npx jest` directly for tests that connect. **No `pretest`** — run **`npm run build-ts`** or **`npm run compile`** first if `dist/` / imports require it.
 - **`npm run build-ts`** — use when you need a clean compile before debugging.
 
 ### Runner and config

@@ -1,7 +1,7 @@
 {
   "author": "Contentstack Ecosystem <ecosystem@contentstack.com>",
   "name": "@contentstack/datasync-mongodb-sdk",
-  "version": "1.0.16",
+  "version": "2.0.0",
   "description": "Mongodb query wrapper around contents synced via @contentstack/content-store-mongodb",
   "main": "dist/index.js",
   "scripts": {
@@ -14,12 +14,12 @@
     "pre-commit": "husky install && husky && chmod +x .husky/pre-commit",
     "start": "dist/index.js",
     "tslint": "npx tslint -c tslint.json 'src/**/*.ts' --fix",
-    "test": "jest"
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js"
   },
   "license": "MIT",
   "dependencies": {
     "lodash": "^4.18.1",
-    "mongodb": "^6.21.0",
+    "mongodb": "^7.10.1",
     "sift": "^17.1.4"
   },
   "devDependencies": {
@@ -38,7 +38,7 @@
     "typescript": "^4.9.5"
   },
   "engines": {
-    "node": ">=8"
+    "node": ">=20.19.0"
   },
   "publishConfig": {
     "access": "public"

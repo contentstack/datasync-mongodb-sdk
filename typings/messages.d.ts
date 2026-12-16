@@ -4,6 +4,8 @@
  */
 export declare const ErrorMessages: {
     readonly INVALID_MONGODB_URI: (uri: any) => string;
+    readonly INVALID_BACKWARD_COMPATIBILITY: "contentStore.backwardCompatibility must be a boolean (true or false)";
+    readonly INVALID_MAX_LIMIT: "contentStore.maxLimit must be a non negative integer (0 turns the cap off)";
     readonly INVALID_DBNAME: "Content store dbName should be of type string and not empty";
     readonly INVALID_ASCENDING_PARAMS: "Invalid parameters for .ascending(). Expected a valid string field name";
     readonly INVALID_DESCENDING_PARAMS: "Invalid parameters for .descending(). Expected a valid string field name";
@@ -23,6 +25,7 @@ export declare const ErrorMessages: {
     readonly MISSING_CONTENT_TYPE_FOR_ENTRY: "Please call .contentType() before .entry()";
     readonly MISSING_CONTENT_TYPE_FOR_ENTRIES: "Please call .contentType() before .entries()";
     readonly INVALID_LIMIT_VALUE: "Invalid value for .limit(). Expected a positive numeric value";
+    readonly LIMIT_ABOVE_MAXIMUM: (value: number, max: number) => string;
     readonly INVALID_SKIP_VALUE: "Invalid value for .skip(). Expected a non-negative numeric value";
     readonly INVALID_ONLY_PARAMS: "Invalid field values for .only(). Expected a non-empty array of field names";
     readonly INVALID_EXCEPT_PARAMS: "Invalid field values for .except(). Expected a non-empty array of field names";
@@ -31,6 +34,7 @@ export declare const ErrorMessages: {
     readonly INVALID_WHERE_PARAMS: "Invalid expression for .where(). Expected a valid expression or function";
     readonly INVALID_QUERY_REFERENCES_PARAMS: "Invalid query object for .queryReferences(). Expected a valid query object";
     readonly INVALID_INCLUDE_PARAMS: "Invalid reference field path for .include(). Expected a valid string or array of strings";
+    readonly FORBIDDEN_QUERY_OPERATOR: (operator: string) => string;
     readonly INVALID_QUERY: "Invalid query provided. Please ensure your query is properly formatted";
     readonly INVALID_QUERIES: "Invalid queries provided. Please ensure all queries are properly formatted";
 };

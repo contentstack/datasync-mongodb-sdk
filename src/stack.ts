@@ -19,7 +19,10 @@ import {
   config,
 } from './config'
 import {
+  findForbiddenOperator,
   getCollectionName,
+  hasCountUnsafeOperator,
+  removeLegacyOptions,
   validateConfig,
   validateURI,
 } from './util'
@@ -27,6 +30,18 @@ import {
   ErrorMessages,
   WarningMessages,
 } from './messages'
+
+// Where datasync-content-store-mongodb writes schemas by default (its config.ts, collection.schema)
+const STORE_SCHEMA_COLLECTION = 'contents'
+
+const hasUserSchemaCollection = (stackConfig) => {
+  const store = stackConfig && stackConfig.contentStore
+  if (!store) {
+    return false
+  }
+
+  return typeof store.collectionName === 'string' || !!(store.collection && typeof store.collection.schema === 'string')
+}
 
 interface IShelf {
   path: string,
@@ -70,10 +85,15 @@ export class Stack {
   private db: Db
 
   constructor(stackConfig, existingDB ? ) {
-    this.config = merge(config, stackConfig)
+    // merge into a fresh object, the module default must not be shared or changed by one Stack
+    this.config = merge({}, config, stackConfig)
     // validates config.locales property
     validateConfig(this.config)
     this.contentStore = this.config.contentStore
+    if (this.contentStore.backwardCompatibility === false && !hasUserSchemaCollection(stackConfig)) {
+      // The content store writes schemas to its entry collection by default (`contents`). Read them from there.
+      this.contentStore.collection = merge({}, this.contentStore.collection, { schema: STORE_SCHEMA_COLLECTION })
+    }
     this.collectionNames = this.contentStore.collection
     this.types = this.contentStore.internal.types
     this.q = {}
@@ -168,7 +188,7 @@ export class Stack {
    *  .connect({overrides})
    *  .then((result) => {
    *    // mongodb connection object
-   *    // indexes will be created on the collection in the background if provided in config
+   *    // indexes are created by datasync-content-store-mongodb, not by this SDK
    *  })
    *  .catch((error) => {
    *    // handle query errors
@@ -180,7 +200,7 @@ export class Stack {
     const dbConfig = merge({}, this.config, overrides).contentStore
 
     const url = validateURI(dbConfig.url)
-    const options = dbConfig.options
+    const options = removeLegacyOptions(dbConfig.options)
     const dbName = dbConfig.dbName
     const client = new MongoClient(url, options)
     this.client = client
@@ -1013,6 +1033,10 @@ export class Stack {
    */
   public limit(no) {
     if (typeof no === 'number' && (no >= 0) && typeof this.q.content_type_uid === 'string') {
+      const max = this.limitCap()
+      if (max > 0 && no > max) {
+        throw new Error(ErrorMessages.LIMIT_ABOVE_MAXIMUM(no, max))
+      }
       this.internal.limit = no
 
       return this
@@ -1076,6 +1100,7 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public query(queryObject = {}) {
+    this.assertSafeQuery(queryObject)
     if (this.q.query && typeof this.q.query === 'object') {
       this.q.query = merge(this.q.query, queryObject)
     } else {
@@ -1157,7 +1182,7 @@ export class Stack {
       }
     })
 
-    this.internal.except = merge(this.contentStore.projections, this.internal.except)
+    this.internal.except = merge({}, this.contentStore.projections, this.internal.except)
 
     return this
   }
@@ -1285,6 +1310,9 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public where(expr) {
+    if (this.contentStore.backwardCompatibility === false) {
+      throw new Error(ErrorMessages.FORBIDDEN_QUERY_OPERATOR('$where'))
+    }
     if (!(expr)) {
       throw new Error(ErrorMessages.INVALID_WHERE_PARAMS)
     } else if (this.q.query && typeof this.q.query === 'object') {
@@ -1439,6 +1467,7 @@ export class Stack {
    */
   public queryReferences(query) {
     if (query && typeof query === 'object') {
+      this.assertSafeQuery(query)
       this.internal.queryReferences = query
 
       return this
@@ -1540,9 +1569,24 @@ export class Stack {
    */
   public find(query = {}) {
     return new Promise(async (resolve, reject) => {
-      const queryFilters = this.preProcess(query)
+      let queryFilters
+      try {
+        queryFilters = this.preProcess(query)
+      } catch (error) {
+        return reject(error)
+      }
+      this.internal.countFilter = queryFilters
 
-      if (this.internal.sort) {
+      const countOnly = this.internal.onlyCount && !this.internal.queryReferences
+      if (countOnly) {
+        // count the matches of the whole filter, not the length of a page
+        this.collection = this.countMatching(this.collection, queryFilters)
+          .then((total) => {
+            this.internal.total = total
+
+            return []
+          })
+      } else if (this.internal.sort) {
         this.collection = this.collection
           .find(queryFilters)
           .sort(this.internal.sort)
@@ -1551,7 +1595,9 @@ export class Stack {
           .find(queryFilters)
       }
 
-      if (this.internal.queryReferences) {
+      if (countOnly) {
+        // nothing to project, the count promise is already set
+      } else if (this.internal.queryReferences) {
         this.collection = this.collection
           .project(this.internal.projections)
           .toArray()
@@ -1580,13 +1626,14 @@ export class Stack {
           }
           if (this.internal.queryReferences) {
             result = result.filter(sift(this.internal.queryReferences))
+            this.internal.total = result.length
             if (this.internal.skip) {
               result = result.splice(this.internal.skip, this.internal.limit)
             } else if (this.internal.limit) {
               result = result.splice(0, this.internal.limit)
             }
           }
-          result = await this.postProcess(result)
+          result = await this.postProcess(result, this.internal.total)
 
           return resolve(result)
         })
@@ -1690,12 +1737,13 @@ export class Stack {
     if (this.internal.only) {
       this.internal.projections = this.internal.only
     } else {
-      this.internal.projections = merge(this.contentStore.projections, this.internal.except)
+      this.internal.projections = merge({}, this.contentStore.projections, this.internal.except)
     }
 
     // set default limit, if .limit() hasn't been called
     if (!(this.internal.limit)) {
-      this.internal.limit = this.contentStore.limit
+      const max = this.limitCap()
+      this.internal.limit = (max > 0) ? Math.min(this.contentStore.limit, max) : this.contentStore.limit
     }
 
     // set default skip, if .skip() hasn't been called
@@ -1715,9 +1763,18 @@ export class Stack {
       }
     }
 
-    const filters = {
+    this.assertSafeQuery(this.q.query)
+    // checked again: the object given to queryReferences() may have changed since it was set
+    this.assertSafeQuery(this.internal.queryReferences)
+    const scope = {
       _content_type_uid: this.q.content_type_uid,
       locale: this.q.locale,
+    }
+    const strict = this.contentStore.backwardCompatibility === false
+    const hasUserQuery = Object.keys(this.q.query).length > 0
+    // strict: the user query is combined with the scope, it cannot replace it
+    const filters = (strict && hasUserQuery) ? { $and: [this.q.query, scope] } : {
+      ...scope,
       ...this.q.query,
     }
 
@@ -1750,6 +1807,33 @@ export class Stack {
    * @method cleanup
    * @summary Does GC, so memory doesn't stackup
    */
+  // the maximum limit applies only with backwardCompatibility false. 0 means no cap.
+  private limitCap(): number {
+    return (this.contentStore.backwardCompatibility === false) ? this.contentStore.maxLimit : 0
+  }
+
+  // countDocuments refuses $where, $near and $nearSphere. Fall back to the deprecated count, or to a find.
+  private async countMatching(collection, filter): Promise<number> {
+    if (!hasCountUnsafeOperator(filter)) {
+      return collection.countDocuments(filter)
+    }
+    if (typeof collection.count === 'function') {
+      return collection.count(filter)
+    }
+
+    return (await collection.find(filter).project({ _id: 1 }).toArray()).length
+  }
+
+  private assertSafeQuery(queryObject) {
+    if (this.contentStore.backwardCompatibility !== false) {
+      return
+    }
+    const forbidden = findForbiddenOperator(queryObject)
+    if (forbidden) {
+      throw new Error(ErrorMessages.FORBIDDEN_QUERY_OPERATOR(forbidden))
+    }
+  }
+
   private cleanup() {
     this.collection = null
     this.internal = null
@@ -1763,7 +1847,7 @@ export class Stack {
    * @param {object} result Result, which's to be manipulated
    * @returns {object} Returns the formatted version of the `result` object
    */
-  private async postProcess(result) {
+  private async postProcess(result, total?: number) {
     const count = (result === null) ? 0 : result.length
     const output: any = {
       locale: this.q.locale,
@@ -1771,7 +1855,7 @@ export class Stack {
     if (this.internal.onlyCount) {
       output.content_type_uid = (this.q.content_type_uid === this.types.assets) ? 'assets' : ((this.q.content_type_uid
         === this.types.content_types) ? 'content_types' : this.q.content_type_uid)
-      output.count = count
+      output.count = (typeof total === 'number') ? total : count
 
       return output
     }
@@ -1804,13 +1888,11 @@ export class Stack {
     }
 
     if (this.internal.includeCount) {
-      output.count = await this.db.collection(getCollectionName({
+      // total of the whole filter (user query included), not the page and not the whole content type
+      output.count = (typeof total === 'number') ? total : await this.countMatching(this.db.collection(getCollectionName({
         content_type_uid: this.q.content_type_uid,
         locale: this.q.locale,
-      }, this.collectionNames))
-      .count({
-        _content_type_uid: this.q.content_type_uid,
-      })
+      }, this.collectionNames)), this.internal.countFilter)
     }
 
     if (this.internal.includeSchema) {
@@ -1819,6 +1901,7 @@ export class Stack {
           locale: this.q.locale,
         }, this.collectionNames))
         .findOne({
+          _content_type_uid: this.types.content_types,
           uid: this.q.content_type_uid,
         }, {
           projection: {
@@ -1865,7 +1948,8 @@ export class Stack {
       this.fetchPathDetails(entries, locale, paths[i].split('.'), queryBucket, shelf, true, entries, 0)
     }
 
-    if (shelf.length === 0) {
+    const assetFilter = this.sanitizeQueryBucket(queryBucket)
+    if (shelf.length === 0 || assetFilter === null) {
       return
     }
 
@@ -1873,7 +1957,7 @@ export class Stack {
         content_type_uid: this.types.assets,
         locale,
       }, this.collectionNames))
-      .find(queryBucket)
+      .find(assetFilter)
       .project({
         _content_type_uid: 0,
         _id: 0,
@@ -1903,8 +1987,10 @@ export class Stack {
    */
   private async includeSpecificReferences(entries: any[], contentTypeUid: string, locale: string, include: string[]) {
     const ctQuery = {
-      _content_type_uid: this.types.content_types,
-      uid: contentTypeUid,
+      $or: [{
+        _content_type_uid: this.types.content_types,
+        uid: contentTypeUid,
+      }],
     }
 
     const {
@@ -1937,7 +2023,6 @@ export class Stack {
   private fetchPathDetails(data: any = {}, locale, pathArr, queryBucket: IQuery, shelf: any = [],
                             assetsOnly = false, parent: any = {}, pos, counter = 0) {
     if (counter === (pathArr.length)) {
-      queryBucket = this.sanitizeQueryBucket(queryBucket)    
       if (data && typeof data === 'object') {
         if (data instanceof Array && data.length) {
           data.forEach((elem, idx) => {
@@ -1955,11 +2040,14 @@ export class Stack {
                 uid: elem,
               })
             } else if (elem && typeof elem === 'object' && elem.hasOwnProperty('_content_type_uid')) {
-              queryBucket.$or.push({
-                _content_type_uid: elem._content_type_uid,
-                locale,
-                uid: elem.uid,
-              })
+              // a stub without a string uid cannot be looked up, but keeps its slot as on master
+              if (typeof elem.uid === 'string') {
+                queryBucket.$or.push({
+                  _content_type_uid: elem._content_type_uid,
+                  locale,
+                  uid: elem.uid,
+                })
+              }
 
               shelf.push({
                 path: data,
@@ -1970,11 +2058,13 @@ export class Stack {
           })
         } else if (typeof data === 'object') {
           if (data.hasOwnProperty('_content_type_uid')) {
-            queryBucket.$or.push({
-              _content_type_uid: data._content_type_uid,
-              locale,
-              uid: data.uid,
-            })
+            if (typeof data.uid === 'string') {
+              queryBucket.$or.push({
+                _content_type_uid: data._content_type_uid,
+                locale,
+                uid: data.uid,
+              })
+            }
 
             shelf.push({
               path: parent,
@@ -2004,13 +2094,13 @@ export class Stack {
         // tslint:disable-next-line: prefer-for-of
         for (let i = 0; i < data.length; i++) {
           if (data[i][currentField]) {
-            this.fetchPathDetails(data[i][currentField], locale, pathArr, this.sanitizeQueryBucket(queryBucket)  , shelf, assetsOnly, data[i],
+            this.fetchPathDetails(data[i][currentField], locale, pathArr, queryBucket, shelf, assetsOnly, data[i],
               currentField, counter)
           }
         }
       } else {
         if (data[currentField]) {
-          this.fetchPathDetails(data[currentField], locale, pathArr, this.sanitizeQueryBucket(queryBucket), shelf, assetsOnly, data,
+          this.fetchPathDetails(data[currentField], locale, pathArr, queryBucket, shelf, assetsOnly, data,
             currentField, counter)
         }
       }
@@ -2023,6 +2113,9 @@ export class Stack {
   private async bindLeftoverAssets(queries: IQuery, locale: string, pointerList: IShelf[]) {
     // const contents = await readFile(getAssetsPath(locale) + '.json')
     const queriesSanitize = this.sanitizeQueryBucket(queries)
+    if (queriesSanitize === null) {
+      return
+    }
     const filteredAssets = await this.db.collection(getCollectionName({
       content_type_uid: this.types.assets,
       locale,
@@ -2048,7 +2141,7 @@ export class Stack {
 
   private async includeReferenceIteration(eQuery: any, ctQuery: any, locale: string, include: string[], oldShelf:
     IShelf[]) {
-    if (oldShelf.length === 0) {
+    if (oldShelf.length === 0 || this.sanitizeQueryBucket(eQuery) === null) {
       return
     } else if (ctQuery.$or.length === 0 && eQuery.$or.length > 0) {
       await this.bindLeftoverAssets(eQuery, locale, oldShelf)
@@ -2106,6 +2199,13 @@ export class Stack {
       throw new Error(ErrorMessages.INVALID_QUERY)
     }
     const querySanitize = this.sanitizeQueryBucket(query)
+    if (querySanitize === null) {
+      return {
+        paths: [],
+        pendingPath: [],
+        schemaList: { $or: [] },
+      }
+    }
     const schemas = await this.db.collection(getCollectionName({
         content_type_uid: this.types.content_types,
         locale,
@@ -2202,6 +2302,13 @@ export class Stack {
       throw new Error(ErrorMessages.INVALID_QUERIES)
     }
     const sanitizeQuery = this.sanitizeQueryBucket(query)
+    if (sanitizeQuery === null) {
+      return {
+        queries: { $or: [] },
+        result: [],
+        shelf: [],
+      }
+    }
     const result = await this.db.collection(getCollectionName({
         content_type_uid: 'entries',
         locale,
@@ -2267,7 +2374,7 @@ export class Stack {
     // iterate over each path in the entries and fetch the references
     // while fetching, keep track of their location
     for (let i = 0, j = paths.length; i < j; i++) {
-      this.fetchPathDetails(entries, locale, paths[i].split('.'), this.sanitizeQueryBucket(queries), objectPointerList, true, entries, 0)
+      this.fetchPathDetails(entries, locale, paths[i].split('.'), queries, objectPointerList, true, entries, 0)
     }
 
     // even after traversing, if no references were found, simply return the entries found thusfar
@@ -2338,6 +2445,13 @@ export class Stack {
   }
 
   private async getAllReferencePaths(contentTypeQueries: IQuery, locale: string) {
+    const ctFilter = this.sanitizeQueryBucket(contentTypeQueries)
+    if (ctFilter === null) {
+      return {
+        ctQueries: { $or: [] } as IQuery,
+        paths: [] as string[],
+      }
+    }
     const contents: any[] = await this.db
       .collection(getCollectionName({
           content_type_uid: this.types.content_types,
@@ -2345,7 +2459,7 @@ export class Stack {
         },
         this.collectionNames,
       ))
-      .find(contentTypeQueries)
+      .find(ctFilter)
       .project({
         _assets: 1,
         _references: 1,
@@ -2440,13 +2554,17 @@ export class Stack {
     return true;
   }
 
+  /**
+   * Returns a safe `$or` filter built from the collected items, or `null` when there is nothing to look up.
+   * An empty bucket must never turn into a match-all filter, so callers skip the query on `null`.
+   */
   private sanitizeQueryBucket(queryBucket: any): any {
     if (!queryBucket || typeof queryBucket !== 'object') {
-      return { $or: [{ _id: { $exists: true } }] };
+      return null;
     }
     const sanitized = { $or: [] };
     if (!Array.isArray(queryBucket.$or)) {
-      return { $or: [{ _id: { $exists: true } }] };
+      return null;
     }
     for (const item of queryBucket.$or) {
       if (!item || typeof item !== 'object') {
@@ -2475,7 +2593,7 @@ export class Stack {
       }
     }
     if (sanitized.$or.length === 0) {
-      return { $or: [{ _id: { $exists: true } }] };
+      return null;
     }
     
     return sanitized;
