@@ -6,6 +6,9 @@
 
 export const config = {
   contentStore: {
+    // true keeps the behaviour of earlier versions (schema collection `content_types`, user query objects
+    // reach MongoDB unchanged). false turns on the stricter behaviour, see the README.
+    backwardCompatibility: true,
     collection: {
       asset: 'contents',
       entry: 'contents',
@@ -27,12 +30,14 @@ export const config = {
     },
     limit: 100,
     locale: 'en-us',
+    // highest value .limit() accepts. 0 turns the cap off. Applies only when backwardCompatibility is false.
+    maxLimit: 100000,
     // http://mongodb.github.io/node-mongodb-native/3.1/api/MongoClient.html
     options: {
       connectTimeoutMS: 15000,
       // keepAlive: true, // The keepAlive option was deprecated in the Node.js Driver starting from version 5.3. In version 6.0 of the driver, the keepAlive option is permanently set to true
       noDelay: true,
-      useNewUrlParser: true,
+      // useNewUrlParser was removed with driver 7 and is rejected by it
     },
     projections: {
       _content_type_uid: 0,

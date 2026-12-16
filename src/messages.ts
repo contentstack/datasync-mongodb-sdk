@@ -6,6 +6,8 @@
 export const ErrorMessages = {
   // Configuration errors
   INVALID_MONGODB_URI: (uri: any) => `MongoDB connection URL: ${uri} must be of type string`,
+  INVALID_BACKWARD_COMPATIBILITY: 'contentStore.backwardCompatibility must be a boolean (true or false)',
+  INVALID_MAX_LIMIT: 'contentStore.maxLimit must be a non negative integer (0 turns the cap off)',
   INVALID_DBNAME: 'Content store dbName should be of type string and not empty',
 
   // Sorting errors
@@ -37,6 +39,7 @@ export const ErrorMessages = {
 
   // Pagination errors
   INVALID_LIMIT_VALUE: 'Invalid value for .limit(). Expected a positive numeric value',
+  LIMIT_ABOVE_MAXIMUM: (value: number, max: number) => `Invalid value for .limit(): ${value} is above the maximum of ${max}. Page through the results with .skip(), or raise contentStore.maxLimit`,
   INVALID_SKIP_VALUE: 'Invalid value for .skip(). Expected a non-negative numeric value',
 
   // Projection errors
@@ -49,6 +52,9 @@ export const ErrorMessages = {
   INVALID_WHERE_PARAMS: 'Invalid expression for .where(). Expected a valid expression or function',
   INVALID_QUERY_REFERENCES_PARAMS: 'Invalid query object for .queryReferences(). Expected a valid query object',
   INVALID_INCLUDE_PARAMS: 'Invalid reference field path for .include(). Expected a valid string or array of strings',
+
+  // Query safety errors (contentStore.backwardCompatibility is false)
+  FORBIDDEN_QUERY_OPERATOR: (operator: string) => `The query operator ${operator} is not allowed when contentStore.backwardCompatibility is false`,
 
   // Query validation errors
   INVALID_QUERY: 'Invalid query provided. Please ensure your query is properly formatted',

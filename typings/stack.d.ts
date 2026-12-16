@@ -83,7 +83,7 @@ export declare class Stack {
      *  .connect({overrides})
      *  .then((result) => {
      *    // mongodb connection object
-     *    // indexes will be created on the collection in the background if provided in config
+     *    // indexes are created by datasync-content-store-mongodb, not by this SDK
      *  })
      *  .catch((error) => {
      *    // handle query errors
@@ -1064,6 +1064,9 @@ export declare class Stack {
      * @method cleanup
      * @summary Does GC, so memory doesn't stackup
      */
+    private limitCap;
+    private countMatching;
+    private assertSafeQuery;
     private cleanup;
     /**
      * @private
@@ -1094,5 +1097,9 @@ export declare class Stack {
     private getAllReferencePaths;
     private sanitizeIQuery;
     private sanityQueryAny;
+    /**
+     * Returns a safe `$or` filter built from the collected items, or `null` when there is nothing to look up.
+     * An empty bucket must never turn into a match-all filter, so callers skip the query on `null`.
+     */
     private sanitizeQueryBucket;
 }
