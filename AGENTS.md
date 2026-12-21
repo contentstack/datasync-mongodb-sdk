@@ -30,9 +30,9 @@ You are working on the **Contentstack DataSync MongoDB SDK** — a library that 
 | Area | Details |
 |------|---------|
 | Language | TypeScript `^4.9.5` (`package.json`); `tsc` → `dist/`, declarations `typings/` (`tsconfig.json`) |
-| Runtime | Node `>=8` (`engines`); README may suggest a newer Node for local dev |
+| Runtime | Node `>=20.19.0` (`engines`) |
 | Build | `npm run compile` (`tsc`); `npm run build-ts` (`clean` + `tsc`) |
-| Test | Jest `^29` + ts-jest, Node env, coverage on (`jest.config.js`). **`npm test` is `jest` only** — no `pretest` in `package.json` |
+| Test | Jest `^29` + ts-jest, Node env, coverage on (`jest.config.js`). **`npm test` runs Jest only, with `--experimental-vm-modules`** (driver 7 needs it) — no `pretest` in `package.json` |
 | Lint | **TSLint** — `npm run tslint` + `tslint.json` on `src/**/*.ts`. **No ESLint** / no `npm run lint` in this repo |
 | Runtime deps | `mongodb`, `lodash`, `sift` |
 | Docs | `npm run build-doc` (builds then JSDoc → `docs/`) |

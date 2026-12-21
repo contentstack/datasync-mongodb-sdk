@@ -3,8 +3,18 @@
  * Copyright (c) 2019 Contentstack LLC
  * MIT Licensed
  */
+/**
+ * Default config. Every key can be overridden by the config passed to `Stack()`.
+ *
+ * The limit options `maxTimeMS`, `maxReferenceResults`, `maxReferenceDepth` and `maxRegexLength` are not set here
+ * on purpose. Not set means: the strict default with `backwardCompatibility` false, no limit with `true`.
+ * An explicit number (0 means no limit) is used in both modes.
+ */
 export declare const config: {
     contentStore: {
+        allowUnsafeWhere: boolean;
+        allowReferenceRegex: boolean;
+        backwardCompatibility: boolean;
         collection: {
             asset: string;
             entry: string;
@@ -26,10 +36,10 @@ export declare const config: {
         };
         limit: number;
         locale: string;
+        maxLimit: number;
         options: {
             connectTimeoutMS: number;
             noDelay: boolean;
-            useNewUrlParser: boolean;
         };
         projections: {
             _content_type_uid: number;

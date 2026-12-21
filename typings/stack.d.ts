@@ -5,11 +5,10 @@
  */
 import { Db } from 'mongodb';
 /**
- * @class Stack
- * @descriptionExpose SDK query methods on Stack
- * @constructor
- * @descriptionProvides a range of connection/disconnect, filters and projections on mongodb
- * @returns {Stack} Returns an instance of `Stack`
+ * Query builder on top of the MongoDB collections that `@contentstack/datasync-content-store-mongodb` writes.
+ * Create it with `Contentstack.Stack(config)`, then chain methods and finish with `find()`, `fetch()` or `count()`.
+ * Never pass request input as a query object, as a regular expression or as a depth. See the Security
+ * section of the README.
  */
 export declare class Stack {
     private q;
@@ -29,7 +28,7 @@ export declare class Stack {
      * @description
      * The sort function requires that the entire sort be able to complete within 32 megabytes.
      * When the sort option consumes more than 32 megabytes, MongoDB will return an error.
-     * @param {string} field The field to sort in ascending order
+     * @param {string} field The field to sort in ascending order. Throws when it starts with `$`
      * @example
      * Stack
      *  .contentType('')
@@ -54,7 +53,7 @@ export declare class Stack {
      * The sort function requires that the entire sort be able to complete within 32 megabytes.
      * When the sort option consumes more than 32 megabytes, MongoDB will return an error.
      *
-     * @param {string} field The field to sort in descending order
+     * @param {string} field The field to sort in descending order. Throws when it starts with `$`
      * @example
      * Stack
      *  .contentType('')
@@ -83,7 +82,7 @@ export declare class Stack {
      *  .connect({overrides})
      *  .then((result) => {
      *    // mongodb connection object
-     *    // indexes will be created on the collection in the background if provided in config
+     *    // indexes are created by datasync-content-store-mongodb, not by this SDK
      *  })
      *  .catch((error) => {
      *    // handle query errors
@@ -101,7 +100,8 @@ export declare class Stack {
     /**
      * @method language
      * @description
-     * Locale to query on
+     * Locale to query on. The locale picks the collection, so it must match
+     * letters, digits, `-` and `_` (1 to 64 characters). Anything else throws, and so does `system`.
      *
      * @param {string} code Query locale's code
      * @example
@@ -623,6 +623,8 @@ export declare class Stack {
      * @description
      * Parameter - used to limit the total no of items returned/scanned
      * Defaults to 100 (internally, which is overridden)
+     * Throws unless the value is a non-negative integer.
+     * With `backwardCompatibility: false` it also throws above `maxLimit`.
      * @param {number} no Max count of the 'items' returned
      *
      * @example
@@ -648,6 +650,7 @@ export declare class Stack {
      * @description
      * Parameter - used to skip initial no of items scanned
      * Defaults to 0 (internally, which is overridden)
+     * Throws unless the value is a non-negative integer. There is no upper bound.
      * @param {number} no Min count of the 'items' to be scanned
      *
      * @example
@@ -686,6 +689,11 @@ export declare class Stack {
      *  .catch((error) => {
      *    // handle query errors
      *  })
+     *
+     * The object is copied, later calls never change the caller's object.
+     * Returns the Stack and does not throw for a scope key. `find()` rejects when the query names `_content_type_uid`
+     * or `locale` with another value than the current scope. The scope value itself, `{$eq: value}`,
+     * `{$in: [value]}` and `{$exists: true}` are accepted.
      *
      * @returns {Stack} Returns an instance of 'stack'
      */
@@ -742,6 +750,9 @@ export declare class Stack {
      * @method regex
      * @description
      * Raw regex to be applied on a field - wrapper
+     * Throws when the pattern is longer than `maxRegexLength`
+     * (256 with `backwardCompatibility: false`, no limit otherwise).
+     * Never pass request input as the pattern. A costly pattern can keep the database busy until `maxTimeMS`.
      *
      * @param {string} field Field on which the regex is to be applied on
      * @param {pattern} pattern Regex pattern
@@ -789,6 +800,9 @@ export declare class Stack {
      * @method where
      * @summary Pass JS expression or a full function to the query system
      * @description
+     * UNSAFE. This method throws unless the config has `contentStore.allowUnsafeWhere: true` (default false, in both
+     * modes). It runs JavaScript on the database server. Never pass request input to it.
+     * A `$where` key inside an object given to `.query()`, `.find()` and similar is always refused.
      * Use the $where operator to pass either a string containing a JavaScript expression or a full JavaScript
      * function to the query system.
      * The $where provides greater flexibility, but requires that the database processes the JavaScript expression or
@@ -911,7 +925,18 @@ export declare class Stack {
      * query on them.Once the references are binded, the query object passed is used
      * for filtering
      * Use `.query()` filters to reduce the total no of documents being scanned
+     * `find()` throws when more than `maxReferenceResults` documents match (100000 with `backwardCompatibility: false`,
+     * no limit otherwise). Code operators such as `$where` in the object are refused.
+     * The object is evaluated inside Node, where no time limit applies. With `backwardCompatibility: false`
+     * every regular expression in it (`$regex`, a RegExp value, at any depth, also under `$not`, `$in`, `$nor`, `$elemMatch`)
+     * is refused unless `contentStore.allowReferenceRegex` is `true`. With that option a best effort check refuses a
+     * pattern that is longer than `maxRegexLength`, holds a back reference, repeats a group that holds a quantifier or an
+     * alternation (such as `(a+)+`), or has more than 3 variable quantifiers. That check is not a guarantee: a pattern
+     * that passes can still block Node. In the default mode only `maxRegexLength` applies, if set, and one warning is logged.
+     * In both modes a `$regex` whose value is not a string or a RegExp (an array, for example) is refused.
+     * To filter with any other pattern use `.regex()` or `.query()`: MongoDB applies `maxTimeMS` to those.
      *
+     * @param {object} query Filter that is applied to the entries after their references are bound
      * @example
      * Stack
      *  .contentType('blog')
@@ -949,6 +974,8 @@ export declare class Stack {
      * @description
      * This method would return all the references of your queried entries (until depth 2)
      * Note: If you wish to increase the depth of the references fetched, call pass a numeric parameter
+     * The depth must be a finite number. With `backwardCompatibility: false` it must be an integer from 0 to
+     * `maxReferenceDepth` (10). With an explicit `maxReferenceDepth` the same upper bound applies in both modes.
      * @example
      * Stack
      *  .contentType('blog')
@@ -963,6 +990,7 @@ export declare class Stack {
      * @description
      * Pass in reference field uids, that you want included in your result.
      * If you want all the references, use .includeReferences()
+     * Throws when the argument is not a string or an array of strings.
      * @example
      * Stack.contentType('blog')
      *  .entries()
@@ -977,8 +1005,8 @@ export declare class Stack {
      * @description
      * Queries the db using the query built/passed
      * Does all the processing, filtering, referencing after querying the DB
-     * @param {object} query Optional query object, that overrides all the
-     * previously build queries
+     * @param {object} query Optional query object. It is merged with the
+     * queries built so far. Code operators such as $where are refused.
      * @public
      * @example
      * Stack
@@ -1023,7 +1051,7 @@ export declare class Stack {
      * @description
      * Queries the db using the query built/passed. Returns a single entry/asset/content type object
      * Does all the processing, filtering, referencing after querying the DB
-     * @param {object} query Optional query object, that overrides all the previously build queries
+     * @param {object} query Optional query object. It is merged with the queries built so far
      *
      * @example
      * Stack
@@ -1040,7 +1068,7 @@ export declare class Stack {
      * @description
      * Queries the db using the query built/passed. Returns a single entry/asset/content type object
      * Does all the processing, filtering, referencing after querying the DB
-     * @param {object} query Optional query object, that overrides all the previously build queries
+     * @param {object} query Optional query object. It is merged with the queries built so far
      *
      * @example
      * Stack
@@ -1061,8 +1089,20 @@ export declare class Stack {
     private preProcess;
     /**
      * @private
+     * @method limitCap
+     * @summary The maximum value for limit(). It applies only with backwardCompatibility false. 0 means no cap.
+     */
+    private limitCap;
+    private countMatching;
+    private assertSafeQuery;
+    private assertScopeKept;
+    private assertReferenceDepth;
+    private timeOptions;
+    private warnMissingLimits;
+    /**
+     * @private
      * @method cleanup
-     * @summary Does GC, so memory doesn't stackup
+     * @summary Drops the per query state, so memory does not stack up
      */
     private cleanup;
     /**
@@ -1094,5 +1134,9 @@ export declare class Stack {
     private getAllReferencePaths;
     private sanitizeIQuery;
     private sanityQueryAny;
+    /**
+     * Returns a safe `$or` filter built from the collected items, or `null` when there is nothing to look up.
+     * An empty bucket must never turn into a match-all filter, so callers skip the query on `null`.
+     */
     private sanitizeQueryBucket;
 }
