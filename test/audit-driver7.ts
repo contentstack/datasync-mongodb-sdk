@@ -37,8 +37,10 @@ describe('mongodb driver 7', () => {
       contentStore: { dbName: 'unit', options: { useNewUrlParser: 'SECRET-A', sslValidate: false, poolSize: 'SECRET-B' } },
     })
     await stack.connect()
-    expect(warn).toHaveBeenCalledTimes(1)
-    const text = String(warn.mock.calls[0][0])
+    // one more warning at connect: no limit is set in the default mode
+    const dropped = warn.mock.calls.map((c) => String(c[0])).filter((t) => t.includes('dropped'))
+    expect(dropped.length).toBe(1)
+    const text = dropped[0]
     expect(text).toContain('useNewUrlParser')
     expect(text).toContain('poolSize')
     expect(text).toContain('sslValidate')
@@ -50,13 +52,15 @@ describe('mongodb driver 7', () => {
     jest.spyOn(MongoClient.prototype, 'connect').mockResolvedValue(undefined as any)
     jest.spyOn(MongoClient.prototype, 'db').mockReturnValue({} as any)
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const stack: any = Contentstack.Stack({ contentStore: { dbName: 'unit' } })
+    const stack: any = Contentstack.Stack({
+      contentStore: { dbName: 'unit', maxTimeMS: 1000, maxReferenceResults: 10, maxReferenceDepth: 3, maxRegexLength: 50 },
+    })
     await stack.connect()
     expect(warn).not.toHaveBeenCalled()
   })
 
   test('connect() rejects an empty url without a connection', async () => {
     const stack: any = Contentstack.Stack({ contentStore: { dbName: 'unit', url: '' } })
-    await expect(stack.connect()).rejects.toThrow('must be of type string')
+    await expect(stack.connect()).rejects.toThrow('must be a non empty string')
   })
 })

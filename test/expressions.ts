@@ -11,7 +11,9 @@ import { entries as blogs } from './data/blog'
 import { entries as categories } from './data/category'
 import { content_types } from './data/content_types'
 
-const scriptConfig = cloneDeep(config)
+const scriptConfig: any = cloneDeep(config)
+// .where() runs JavaScript on the server. It works only with this option.
+scriptConfig.contentStore.allowUnsafeWhere = true
 const collNameConfig: any = scriptConfig.contentStore.collection
 collNameConfig.asset = 'contents.expressions'
 collNameConfig.entry = 'contents.expressions'

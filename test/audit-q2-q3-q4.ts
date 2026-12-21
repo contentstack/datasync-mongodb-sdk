@@ -51,13 +51,24 @@ describe('Q2 user query objects', () => {
     return q
   }
 
-  test.each(dangerous)('compat true: %s reaches MongoDB unchanged', async (name, bad) => {
+  // the code operators are refused in every mode (changed in 2.0.0). $out and $merge only with backwardCompatibility false.
+  const codeOperators = dangerous.filter(([name]) => !['$out', '$merge'].includes(name))
+  const writeOperators = dangerous.filter(([name]) => ['$out', '$merge'].includes(name))
+
+  test.each(codeOperators)('compat true: %s is refused too (closed in both modes)', async (_name, bad) => {
     const db = new FakeDb(buildData())
     const stack: any = Contentstack.Stack(cfg(), db)
-    // the fake does not know the operator, the call is only recorded
+    expect(() => stack.contentType('blog').entries().query(bad)).toThrow('not allowed')
+    expect(() => stack.contentType('blog').entries().queryReferences(bad)).toThrow('not allowed')
+    await expect(stack.contentType('blog').entries().find(bad)).rejects.toThrow('not allowed')
+    expect(db.calls.length).toBe(0)
+  })
+
+  test.each(writeOperators)('compat true: %s still reaches MongoDB unchanged (only refused with false)', async (name, bad) => {
+    const db = new FakeDb(buildData())
+    const stack: any = Contentstack.Stack(cfg(), db)
     const q = stack.contentType('blog').entries().query(bad)
     try { await q.find() } catch (e) { /* sift may reject the operator, the filter was still sent */ }
-    expect(db.calls[0].filter).toEqual({ _content_type_uid: 'blog', locale: 'en-us', ...bad })
     expect(JSON.stringify(db.calls[0].filter)).toContain(name)
   })
 
@@ -154,11 +165,12 @@ describe('Q2 user query objects', () => {
       expect(() => strict().contentType('blog').entries().queryReferences(top)).toThrow('not allowed')
     })
 
-    test('compat true: arrays with accessors, own iterators and Proxy objects are accepted (old behaviour)', () => {
+    test('compat true: arrays with own iterators and Proxy objects are refused too (changed in 2.0.0, they can hide an operator)', () => {
       const stack: any = Contentstack.Stack(cfg(), new FakeDb())
       const arr: any = [1]
       arr[Symbol.iterator] = function* () { /* nothing */ }
-      expect(() => stack.contentType('blog').entries().query({ a: { $in: arr }, b: new Proxy({}, {}) })).not.toThrow()
+      expect(() => stack.contentType('blog').entries().query({ a: { $in: arr } })).toThrow('not allowed')
+      expect(() => stack.contentType('blog').entries().query({ b: new Proxy({}, {}) })).toThrow('not allowed')
     })
 
     test('normal values still pass in strict mode', () => {
@@ -208,9 +220,9 @@ describe('Q2 user query objects', () => {
     })
   })
 
-  test('compat true: toBSON and getters reach the query unchanged (old behaviour)', () => {
+  test('compat true: toBSON is refused too (changed in 2.0.0, it can hide an operator)', () => {
     const stack: any = Contentstack.Stack(cfg(), new FakeDb())
-    expect(() => stack.contentType('blog').entries().query(Object.create({ toBSON() { return {} } }))).not.toThrow()
+    expect(() => stack.contentType('blog').entries().query(Object.create({ toBSON() { return {} } }))).toThrow('not allowed')
   })
 
   test('backwardCompatibility must be a boolean', () => {
@@ -218,9 +230,28 @@ describe('Q2 user query objects', () => {
     expect(() => Contentstack.Stack(cfg({ backwardCompatibility: 0 }), new FakeDb())).toThrow('boolean')
   })
 
-  test('compat false: where() is rejected', () => {
-    const stack: any = Contentstack.Stack(cfg({ backwardCompatibility: false }), new FakeDb())
+  test.each([true, false])('where() is rejected unless allowUnsafeWhere is true (backwardCompatibility %p)', (compat) => {
+    const stack: any = Contentstack.Stack(cfg({ backwardCompatibility: compat }), new FakeDb())
     expect(() => stack.contentType('blog').entries().where('this.a == 1')).toThrow('$where')
+    expect(() => stack.contentType('blog').entries().where(function() { return true })).toThrow('$where')
+  })
+
+  test.each([true, false])('allowUnsafeWhere true: where() works, a $where in a query object is still refused (compat %p)', async (compat) => {
+    const db = new FakeDb(buildData(), { rejectCountOperators: false })
+    const stack: any = Contentstack.Stack(cfg({ allowUnsafeWhere: true, backwardCompatibility: compat }), db)
+    const res: any = await stack.contentType('blog').entries().where('this.uid == "b1"').find()
+    expect(res.entries.length).toBe(1)
+    expect(() => stack.contentType('blog').entries().query({ $where: 'this.uid == "b1"' })).toThrow('not allowed')
+    expect(() => stack.contentType('blog').entries().where('1').queryReferences({ $where: 'x' })).toThrow('not allowed')
+    // the scope still applies next to the where clause
+    const authors: any = await stack.contentType('author').entries().where('this.uid == "b1"').find()
+    expect(authors.entries.length).toBe(0)
+  })
+
+  test('allowUnsafeWhere must be a boolean', () => {
+    expect(() => Contentstack.Stack(cfg({ allowUnsafeWhere: 'yes' }), new FakeDb())).toThrow('allowUnsafeWhere')
+    const stack: any = Contentstack.Stack(cfg(), new FakeDb())
+    expect(stack.contentStore.allowUnsafeWhere).toBe(false)
   })
 
   test('compat false: a bad operator in find(query) or queryReferences is rejected', async () => {
@@ -229,24 +260,27 @@ describe('Q2 user query objects', () => {
     await expect(stack.contentType('blog').entries().query({ title: 'x' }).find({ $where: 'x' })).rejects.toThrow('not allowed')
   })
 
-  test('compat true: the user query can override the content type (old behaviour kept)', async () => {
+  test.each([true, false])('the user query cannot replace the content type or the locale, it is refused (SDK-2, compat %p)', async (compat) => {
     const db = new FakeDb(buildData())
-    const stack: any = Contentstack.Stack(cfg(), db)
-    const res: any = await stack.contentType('blog').entries().query({ _content_type_uid: 'author' }).limit(3).find()
-    expect(res.entries.length).toBe(3)
-    expect(res.entries[0]._content_type_uid).toBeUndefined() // projected out, but they are authors
-    expect(res.entries[0].title).toMatch(/Author/)
-  })
-
-  test('compat false: the user query cannot override the content type or the locale', async () => {
-    const db = new FakeDb(buildData())
-    const stack: any = Contentstack.Stack(cfg({ backwardCompatibility: false }), db)
-    const res: any = await stack.contentType('blog').entries().query({ _content_type_uid: 'author' }).find()
-    expect(res.entries.length).toBe(0)
-    const fr: any = await stack.contentType('blog').entries().query({ locale: 'fr-fr' }).find()
+    const stack: any = Contentstack.Stack(cfg({ backwardCompatibility: compat }), db)
+    const run = (q) => stack.contentType('blog').entries().query(q).find()
+    await expect(run({ _content_type_uid: 'author' })).rejects.toThrow('cannot replace the content type or the locale')
+    await expect(run({ _content_type_uid: { $in: ['blog', 'news'] } })).rejects.toThrow('_content_type_uid')
+    await expect(run({ _content_type_uid: { $exists: false }, locale: { $exists: false } })).rejects.toThrow('cannot replace')
+    await expect(run({ locale: 'fr-fr' })).rejects.toThrow('locale')
+    await expect(run({ $and: [{ locale: 'fr-fr' }] })).rejects.toThrow('locale')
+    // find(query) goes through the same check
+    await expect(stack.contentType('blog').entries().find({ locale: 'fr-fr' })).rejects.toThrow('locale')
+    // nothing reached the database
+    expect(db.calls.length).toBe(0)
+    // the same value as the scope, and a choice inside $or, are not a replacement
+    const same: any = await stack.contentType('blog').entries().query({ _content_type_uid: 'blog', locale: 'en-us' }).find()
+    expect(same.entries.length).toBe(5)
+    const choice: any = await stack.contentType('blog').entries().query({ $or: [{ _content_type_uid: 'other' }, { uid: 'b1' }] }).find()
+    expect(choice.entries.length).toBe(1)
+    // with a language() call the scope of that locale is the reference
+    const fr: any = await stack.contentType('blog').entries().language('fr-fr').query({ locale: 'fr-fr' }).find()
     expect(fr.entries.length).toBe(0)
-    const ok: any = await stack.contentType('blog').entries().query({ uid: 'b1' }).find()
-    expect(ok.entries.length).toBe(1)
   })
 
   test('compat false: a normal query and an empty query still work', async () => {

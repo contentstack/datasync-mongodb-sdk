@@ -5,6 +5,7 @@
  */
 
 import {
+  cloneDeep,
   merge,
   mergeWith,
   remove,
@@ -19,17 +20,27 @@ import {
   config,
 } from './config'
 import {
+  CODE_OPERATORS,
+  collectRegexPatterns,
+  hasInvalidRegexValue,
   findForbiddenOperator,
   getCollectionName,
   hasCountUnsafeOperator,
+  isSafeRegexPattern,
+  MAX_QUERY_DEPTH,
   removeLegacyOptions,
+  resolveLimit,
   validateConfig,
   validateURI,
+  warnWeakConnectionOptions,
 } from './util'
 import {
   ErrorMessages,
   WarningMessages,
 } from './messages'
+
+// the slow includeReferences() warning is printed once per process, not once per call
+let slowIncludeWarned = false
 
 // Where datasync-content-store-mongodb writes schemas by default (its config.ts, collection.schema)
 const STORE_SCHEMA_COLLECTION = 'contents'
@@ -42,6 +53,38 @@ const hasUserSchemaCollection = (stackConfig) => {
 
   return typeof store.collectionName === 'string' || !!(store.collection && typeof store.collection.schema === 'string')
 }
+
+// True when a query value on `_content_type_uid` or `locale` keeps the scope: the scope value itself, or an operator
+// object that can only match it: {$eq: v}, {$in: [v]} (only v), {$exists: true}. Anything else replaces the scope.
+const keepsScope = (value: any, scopeValue: any): boolean => {
+  if (value === scopeValue) {
+    return true
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof RegExp) {
+    return false
+  }
+  const keys = Object.keys(value)
+
+  return keys.length > 0 && keys.every((op) => {
+    if (op === '$eq') {
+      return value[op] === scopeValue
+    }
+    if (op === '$in') {
+      return Array.isArray(value[op]) && value[op].length > 0 && value[op].every((item) => item === scopeValue)
+    }
+    if (op === '$exists') {
+      return value[op] === true
+    }
+
+    return false
+  })
+}
+
+// one warning per process when .queryReferences() gets a regular expression in the default mode
+let referenceRegexWarned = false
+
+// locale codes: the code is part of the collection name, so no dot, $ or other characters
+const LOCALE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 
 interface IShelf {
   path: string,
@@ -67,11 +110,10 @@ interface ICollectionNames {
 }
 
 /**
- * @class Stack
- * @descriptionExpose SDK query methods on Stack
- * @constructor
- * @descriptionProvides a range of connection/disconnect, filters and projections on mongodb
- * @returns {Stack} Returns an instance of `Stack`
+ * Query builder on top of the MongoDB collections that `@contentstack/datasync-content-store-mongodb` writes.
+ * Create it with `Contentstack.Stack(config)`, then chain methods and finish with `find()`, `fetch()` or `count()`.
+ * Never pass request input as a query object, as a regular expression or as a depth. See the Security
+ * section of the README.
  */
 export class Stack {
   private q: any
@@ -87,7 +129,7 @@ export class Stack {
   constructor(stackConfig, existingDB ? ) {
     // merge into a fresh object, the module default must not be shared or changed by one Stack
     this.config = merge({}, config, stackConfig)
-    // validates config.locales property
+    // validates the contentStore config
     validateConfig(this.config)
     this.contentStore = this.config.contentStore
     if (this.contentStore.backwardCompatibility === false && !hasUserSchemaCollection(stackConfig)) {
@@ -108,7 +150,7 @@ export class Stack {
    * @description
    * The sort function requires that the entire sort be able to complete within 32 megabytes.
    * When the sort option consumes more than 32 megabytes, MongoDB will return an error.
-   * @param {string} field The field to sort in ascending order
+   * @param {string} field The field to sort in ascending order. Throws when it starts with `$`
    * @example
    * Stack
    *  .contentType('')
@@ -127,6 +169,8 @@ export class Stack {
   public ascending(field) {
     if (typeof this.q.content_type_uid !== 'string' || typeof field !== 'string' || field.length === 0) {
       throw new Error(ErrorMessages.INVALID_ASCENDING_PARAMS)
+    } else if (field.charAt(0) === '$') {
+      throw new Error(ErrorMessages.INVALID_SORT_FIELD)
     } else if (this.internal.sort && typeof this.internal.sort === 'object') {
       this.internal.sort[field] = 1
     } else {
@@ -146,7 +190,7 @@ export class Stack {
    * The sort function requires that the entire sort be able to complete within 32 megabytes.
    * When the sort option consumes more than 32 megabytes, MongoDB will return an error.
    *
-   * @param {string} field The field to sort in descending order
+   * @param {string} field The field to sort in descending order. Throws when it starts with `$`
    * @example
    * Stack
    *  .contentType('')
@@ -165,6 +209,8 @@ export class Stack {
   public descending(field) {
     if (typeof this.q.content_type_uid !== 'string' || typeof field !== 'string' || field.length === 0) {
       throw new Error(ErrorMessages.INVALID_DESCENDING_PARAMS)
+    } else if (field.charAt(0) === '$') {
+      throw new Error(ErrorMessages.INVALID_SORT_FIELD)
     } else if (this.internal.sort && typeof this.internal.sort === 'object') {
       this.internal.sort[field] = -1
     } else {
@@ -201,6 +247,8 @@ export class Stack {
 
     const url = validateURI(dbConfig.url)
     const options = removeLegacyOptions(dbConfig.options)
+    warnWeakConnectionOptions(url, options)
+    this.warnMissingLimits(dbConfig)
     const dbName = dbConfig.dbName
     const client = new MongoClient(url, options)
     this.client = client
@@ -223,7 +271,8 @@ export class Stack {
   /**
    * @method language
    * @description
-   * Locale to query on
+   * Locale to query on. The locale picks the collection, so it must match
+   * letters, digits, `-` and `_` (1 to 64 characters). Anything else throws, and so does `system`.
    *
    * @param {string} code Query locale's code
    * @example
@@ -243,7 +292,8 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public language(code) {
-    if (typeof code !== 'string' || code.length === 0) {
+    // 'system' would read the system.* collections, the store refuses it too
+    if (typeof code !== 'string' || !LOCALE_PATTERN.test(code) || /^system$/i.test(code)) {
       throw new Error(ErrorMessages.INVALID_LANGUAGE_PARAMS)
     }
     this.q.locale = code
@@ -822,6 +872,8 @@ export class Stack {
     if (uid && typeof uid === 'string') {
       this.q.query = this.q.query || {}
       this.q.query.uid = uid
+      // also kept apart, so that a later .query({ uid: ... }) cannot replace it
+      this.internal.uid = uid
     }
     this.internal.limit = 1
     this.internal.single = true
@@ -883,9 +935,9 @@ export class Stack {
     if (uid && typeof uid === 'string') {
       stack.q.query = stack.q.query || {}
       stack.q.query.uid = uid
+      stack.internal.uid = uid
     }
     stack.q.content_type_uid = this.types.assets
-    // stack.collection = stack.db.collection(stack.contentStore.collectionName)
     stack.internal.limit = 1
     stack.internal.single = true
 
@@ -914,7 +966,6 @@ export class Stack {
   public assets() {
     const stack = new Stack(this.config, this.db)
     stack.q.content_type_uid = this.types.assets
-    // stack.collection = stack.db.collection(stack.contentStore.collectionName)
 
     return stack
   }
@@ -946,9 +997,9 @@ export class Stack {
     if (uid && typeof uid === 'string') {
       stack.q.query = stack.q.query || {}
       stack.q.query.uid = uid
+      stack.internal.uid = uid
     }
     stack.q.content_type_uid = this.types.content_types
-    // stack.collection = stack.db.collection(stack.contentStore.collectionName)
     stack.internal.limit = 1
     stack.internal.single = true
 
@@ -976,7 +1027,6 @@ export class Stack {
   public schemas() {
     const stack = new Stack(this.config, this.db)
     stack.q.content_type_uid = this.types.content_types
-    // stack.collection = stack.db.collection(stack.contentStore.collectionName)
 
     return stack
   }
@@ -1002,7 +1052,6 @@ export class Stack {
   public contentTypes() {
     const stack = new Stack(this.config, this.db)
     stack.q.content_type_uid = this.types.content_types
-    // stack.collection = stack.db.collection(stack.contentStore.collectionName)
 
     return stack
   }
@@ -1013,6 +1062,8 @@ export class Stack {
    * @description
    * Parameter - used to limit the total no of items returned/scanned
    * Defaults to 100 (internally, which is overridden)
+   * Throws unless the value is a non-negative integer.
+   * With `backwardCompatibility: false` it also throws above `maxLimit`.
    * @param {number} no Max count of the 'items' returned
    *
    * @example
@@ -1032,7 +1083,7 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public limit(no) {
-    if (typeof no === 'number' && (no >= 0) && typeof this.q.content_type_uid === 'string') {
+    if (Number.isInteger(no) && (no >= 0) && typeof this.q.content_type_uid === 'string') {
       const max = this.limitCap()
       if (max > 0 && no > max) {
         throw new Error(ErrorMessages.LIMIT_ABOVE_MAXIMUM(no, max))
@@ -1050,6 +1101,7 @@ export class Stack {
    * @description
    * Parameter - used to skip initial no of items scanned
    * Defaults to 0 (internally, which is overridden)
+   * Throws unless the value is a non-negative integer. There is no upper bound.
    * @param {number} no Min count of the 'items' to be scanned
    *
    * @example
@@ -1069,7 +1121,7 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public skip(no) {
-    if (typeof no === 'number' && (no >= 0) && typeof this.q.content_type_uid === 'string') {
+    if (Number.isInteger(no) && (no >= 0) && typeof this.q.content_type_uid === 'string') {
       this.internal.skip = no
 
       return this
@@ -1097,6 +1149,11 @@ export class Stack {
    *    // handle query errors
    *  })
    *
+   * The object is copied, later calls never change the caller's object.
+   * Returns the Stack and does not throw for a scope key. `find()` rejects when the query names `_content_type_uid`
+   * or `locale` with another value than the current scope. The scope value itself, `{$eq: value}`,
+   * `{$in: [value]}` and `{$exists: true}` are accepted.
+   *
    * @returns {Stack} Returns an instance of 'stack'
    */
   public query(queryObject = {}) {
@@ -1104,7 +1161,8 @@ export class Stack {
     if (this.q.query && typeof this.q.query === 'object') {
       this.q.query = merge(this.q.query, queryObject)
     } else {
-      this.q.query = queryObject
+      // a copy: a later find(query) writes into this.q.query, never into the caller's object
+      this.q.query = merge({}, queryObject)
     }
 
     return this
@@ -1192,6 +1250,9 @@ export class Stack {
    * @method regex
    * @description
    * Raw regex to be applied on a field - wrapper
+   * Throws when the pattern is longer than `maxRegexLength`
+   * (256 with `backwardCompatibility: false`, no limit otherwise).
+   * Never pass request input as the pattern. A costly pattern can keep the database busy until `maxTimeMS`.
    *
    * @param {string} field Field on which the regex is to be applied on
    * @param {pattern} pattern Regex pattern
@@ -1214,7 +1275,12 @@ export class Stack {
   public regex(field, pattern, options = 'i') {
     if (!(field) || !(pattern) || typeof field !== 'string' || typeof pattern !== 'string') {
       throw new Error(ErrorMessages.INVALID_REGEX_PARAMS)
-    } else if (this.q.query && typeof this.q.query === 'object') {
+    }
+    const maxRegex = resolveLimit(this.contentStore, 'maxRegexLength')
+    if (maxRegex > 0 && pattern.length > maxRegex) {
+      throw new Error(ErrorMessages.REGEX_TOO_LONG(maxRegex))
+    }
+    if (this.q.query && typeof this.q.query === 'object') {
       this.q.query = merge(this.q.query, {
         [field]: {
           $options: options,
@@ -1258,7 +1324,8 @@ export class Stack {
     if (!values || typeof values !== 'object' || !(values instanceof Array)) {
       throw new Error(ErrorMessages.INVALID_TAGS_PARAMS)
     }
-    // filter non-string keys
+    // filter non-string keys, on a copy: the caller's array is not changed
+    values = values.slice()
     remove(values, (value) => {
       return typeof value !== 'string'
     })
@@ -1282,6 +1349,9 @@ export class Stack {
    * @method where
    * @summary Pass JS expression or a full function to the query system
    * @description
+   * UNSAFE. This method throws unless the config has `contentStore.allowUnsafeWhere: true` (default false, in both
+   * modes). It runs JavaScript on the database server. Never pass request input to it.
+   * A `$where` key inside an object given to `.query()`, `.find()` and similar is always refused.
    * Use the $where operator to pass either a string containing a JavaScript expression or a full JavaScript
    * function to the query system.
    * The $where provides greater flexibility, but requires that the database processes the JavaScript expression or
@@ -1310,26 +1380,14 @@ export class Stack {
    * @returns {Stack} Returns an instance of 'stack'
    */
   public where(expr) {
-    if (this.contentStore.backwardCompatibility === false) {
-      throw new Error(ErrorMessages.FORBIDDEN_QUERY_OPERATOR('$where'))
+    if (this.contentStore.allowUnsafeWhere !== true) {
+      throw new Error(ErrorMessages.WHERE_NOT_ALLOWED)
     }
-    if (!(expr)) {
+    if (!(expr) || (typeof expr !== 'function' && typeof expr !== 'string')) {
       throw new Error(ErrorMessages.INVALID_WHERE_PARAMS)
-    } else if (this.q.query && typeof this.q.query === 'object') {
-      if (typeof expr === 'function') {
-        expr = expr.toString()
-      }
-      this.q.query = merge(this.q.query, {
-        $where: expr,
-      })
-    } else {
-      if (typeof expr === 'function') {
-        expr = expr.toString()
-      }
-      this.q.query = {
-        $where: expr,
-      }
     }
+    // kept outside the query object: a $where inside a query object is always refused
+    this.internal.where = (typeof expr === 'function') ? expr.toString() : expr
 
     return this
   }
@@ -1405,7 +1463,6 @@ export class Stack {
    *
    * @returns {Stack} Returns an instance of 'stack'
    */
-
   public includeContentType() {
     this.internal.includeSchema = true
 
@@ -1449,7 +1506,18 @@ export class Stack {
    * query on them.Once the references are binded, the query object passed is used
    * for filtering
    * Use `.query()` filters to reduce the total no of documents being scanned
+   * `find()` throws when more than `maxReferenceResults` documents match (100000 with `backwardCompatibility: false`,
+   * no limit otherwise). Code operators such as `$where` in the object are refused.
+   * The object is evaluated inside Node, where no time limit applies. With `backwardCompatibility: false`
+   * every regular expression in it (`$regex`, a RegExp value, at any depth, also under `$not`, `$in`, `$nor`, `$elemMatch`)
+   * is refused unless `contentStore.allowReferenceRegex` is `true`. With that option a best effort check refuses a
+   * pattern that is longer than `maxRegexLength`, holds a back reference, repeats a group that holds a quantifier or an
+   * alternation (such as `(a+)+`), or has more than 3 variable quantifiers. That check is not a guarantee: a pattern
+   * that passes can still block Node. In the default mode only `maxRegexLength` applies, if set, and one warning is logged.
+   * In both modes a `$regex` whose value is not a string or a RegExp (an array, for example) is refused.
+   * To filter with any other pattern use `.regex()` or `.query()`: MongoDB applies `maxTimeMS` to those.
    *
+   * @param {object} query Filter that is applied to the entries after their references are bound
    * @example
    * Stack
    *  .contentType('blog')
@@ -1467,7 +1535,7 @@ export class Stack {
    */
   public queryReferences(query) {
     if (query && typeof query === 'object') {
-      this.assertSafeQuery(query)
+      this.assertSafeQuery(query, true)
       this.internal.queryReferences = query
 
       return this
@@ -1502,6 +1570,8 @@ export class Stack {
    * @description
    * This method would return all the references of your queried entries (until depth 2)
    * Note: If you wish to increase the depth of the references fetched, call pass a numeric parameter
+   * The depth must be a finite number. With `backwardCompatibility: false` it must be an integer from 0 to
+   * `maxReferenceDepth` (10). With an explicit `maxReferenceDepth` the same upper bound applies in both modes.
    * @example
    * Stack
    *  .contentType('blog')
@@ -1510,8 +1580,12 @@ export class Stack {
    * @returns {Stack} Returns 'this' instance (of Stack)
    */
   public includeReferences(depth?: number) {
-    console.warn(WarningMessages.SLOW_INCLUDE_REFERENCES)
+    if (!slowIncludeWarned) {
+      slowIncludeWarned = true
+      console.warn(WarningMessages.SLOW_INCLUDE_REFERENCES)
+    }
     if (typeof depth === 'number') {
+      this.assertReferenceDepth(depth)
       this.q.referenceDepth = depth
     }
     this.internal.includeAllReferences = true
@@ -1525,6 +1599,7 @@ export class Stack {
    * @description
    * Pass in reference field uids, that you want included in your result.
    * If you want all the references, use .includeReferences()
+   * Throws when the argument is not a string or an array of strings.
    * @example
    * Stack.contentType('blog')
    *  .entries()
@@ -1533,7 +1608,9 @@ export class Stack {
    * @returns {Stack} Returns 'this' instance (of Stack)
    */
   public include(fields) {
-    if (fields.length === 0) {
+    if (typeof fields !== 'string' && !Array.isArray(fields)) {
+      throw new Error(ErrorMessages.INVALID_INCLUDE_PARAMS)
+    } else if (fields.length === 0) {
       throw new Error(ErrorMessages.INVALID_INCLUDE_PARAMS)
     } else if (typeof fields === 'string') {
       this.internal.includeSpecificReferences = [fields]
@@ -1550,8 +1627,8 @@ export class Stack {
    * @description
    * Queries the db using the query built/passed
    * Does all the processing, filtering, referencing after querying the DB
-   * @param {object} query Optional query object, that overrides all the
-   * previously build queries
+   * @param {object} query Optional query object. It is merged with the
+   * queries built so far. Code operators such as $where are refused.
    * @public
    * @example
    * Stack
@@ -1586,21 +1663,23 @@ export class Stack {
 
             return []
           })
-      } else if (this.internal.sort) {
-        this.collection = this.collection
-          .find(queryFilters)
-          .sort(this.internal.sort)
       } else {
+        // preProcess always sets a sort
         this.collection = this.collection
-          .find(queryFilters)
+          .find(queryFilters, this.timeOptions())
+          .sort(this.internal.sort)
       }
 
       if (countOnly) {
         // nothing to project, the count promise is already set
       } else if (this.internal.queryReferences) {
-        this.collection = this.collection
-          .project(this.internal.projections)
-          .toArray()
+        // every document is read and filtered in process. Read one more than the cap, to see that it was hit.
+        const cap = resolveLimit(this.contentStore, 'maxReferenceResults')
+        let cursor = this.collection.project(this.internal.projections)
+        if (cap > 0) {
+          cursor = cursor.limit(cap + 1)
+        }
+        this.collection = cursor.toArray()
       } else {
         this.collection = this.collection
           .project(this.internal.projections)
@@ -1611,6 +1690,10 @@ export class Stack {
 
       return this.collection
         .then(async (result) => {
+          const referenceCap = resolveLimit(this.contentStore, 'maxReferenceResults')
+          if (this.internal.queryReferences && referenceCap > 0 && result.length > referenceCap) {
+            throw new Error(ErrorMessages.TOO_MANY_REFERENCE_RESULTS(referenceCap))
+          }
           // Ignore references include, for empty list, exclude call, content type & assets
           if (result.length === 0 || this.internal.excludeReferences || this.q.content_type_uid === this
             .types.content_types || this.q.content_type_uid
@@ -1625,7 +1708,7 @@ export class Stack {
             await this.includeAssetsOnly(result, this.q.content_type_uid, this.q.locale)
           }
           if (this.internal.queryReferences) {
-            result = result.filter(sift(this.internal.queryReferences))
+            result = result.filter(sift(this.internal.queryReferencesChecked))
             this.internal.total = result.length
             if (this.internal.skip) {
               result = result.splice(this.internal.skip, this.internal.limit)
@@ -1678,7 +1761,7 @@ export class Stack {
    * @description
    * Queries the db using the query built/passed. Returns a single entry/asset/content type object
    * Does all the processing, filtering, referencing after querying the DB
-   * @param {object} query Optional query object, that overrides all the previously build queries
+   * @param {object} query Optional query object. It is merged with the queries built so far
    *
    * @example
    * Stack
@@ -1690,6 +1773,10 @@ export class Stack {
    */
   public findOne(query = {}) {
     this.internal.single = true
+    if (!this.internal.limit) {
+      // only the first document is returned
+      this.internal.limit = 1
+    }
 
     return this.find(query)
   }
@@ -1700,7 +1787,7 @@ export class Stack {
    * @description
    * Queries the db using the query built/passed. Returns a single entry/asset/content type object
    * Does all the processing, filtering, referencing after querying the DB
-   * @param {object} query Optional query object, that overrides all the previously build queries
+   * @param {object} query Optional query object. It is merged with the queries built so far
    *
    * @example
    * Stack
@@ -1712,6 +1799,9 @@ export class Stack {
    */
   public fetch(query = {}) {
     this.internal.single = true
+    if (!this.internal.limit) {
+      this.internal.limit = 1
+    }
 
     return this.find(query)
   }
@@ -1728,11 +1818,16 @@ export class Stack {
     if (this.q.query && typeof this.q.query === 'object') {
       this.q.query = merge(this.q.query, query)
     } else {
-      this.q.query = {}
+      // a copy: the caller's object is never changed
+      this.q.query = (query && typeof query === 'object') ? merge({}, query) : {}
     }
 
     // tslint:disable-next-line: max-line-length
     this.q.referenceDepth = (typeof this.q.referenceDepth === 'number') ? this.q.referenceDepth : this.contentStore.referenceDepth
+    if (this.internal.includeAllReferences) {
+      // also covers the default referenceDepth from the config
+      this.assertReferenceDepth(this.q.referenceDepth)
+    }
 
     if (this.internal.only) {
       this.internal.projections = this.internal.only
@@ -1765,18 +1860,27 @@ export class Stack {
 
     this.assertSafeQuery(this.q.query)
     // checked again: the object given to queryReferences() may have changed since it was set
-    this.assertSafeQuery(this.internal.queryReferences)
-    const scope = {
+    this.assertSafeQuery(this.internal.queryReferences, true)
+    // sift runs after the awaited reads. Filter with a copy made right after the check, so a later change to the
+    // caller's object cannot add a pattern that was never checked. cloneDeep keeps RegExp values.
+    this.internal.queryReferencesChecked = this.internal.queryReferences ? cloneDeep(this.internal.queryReferences) : undefined
+    const scope: any = {
       _content_type_uid: this.q.content_type_uid,
       locale: this.q.locale,
     }
-    const strict = this.contentStore.backwardCompatibility === false
-    const hasUserQuery = Object.keys(this.q.query).length > 0
-    // strict: the user query is combined with the scope, it cannot replace it
-    const filters = (strict && hasUserQuery) ? { $and: [this.q.query, scope] } : {
-      ...scope,
-      ...this.q.query,
+    this.assertScopeKept(this.q.query, scope)
+    if (typeof this.internal.uid === 'string') {
+      // .entry(uid), .asset(uid) and .schema(uid): a later .query() cannot replace it
+      scope.uid = this.internal.uid
     }
+    // the user query is combined with the scope in every mode, so it cannot replace the scope
+    const hasUserQuery = Object.keys(this.q.query).length > 0
+    const clauses: any[] = hasUserQuery ? [this.q.query, scope] : [scope]
+    if (typeof this.internal.where === 'string') {
+      // set by .where(), allowed only with allowUnsafeWhere. Added after the check of the query object.
+      clauses.push({ $where: this.internal.where })
+    }
+    const filters = (clauses.length === 1) ? scope : { $and: clauses }
 
     if (this.q.content_type_uid === this.types.assets) {
       // allow querying only on published assets..!
@@ -1804,10 +1908,9 @@ export class Stack {
 
   /**
    * @private
-   * @method cleanup
-   * @summary Does GC, so memory doesn't stackup
+   * @method limitCap
+   * @summary The maximum value for limit(). It applies only with backwardCompatibility false. 0 means no cap.
    */
-  // the maximum limit applies only with backwardCompatibility false. 0 means no cap.
   private limitCap(): number {
     return (this.contentStore.backwardCompatibility === false) ? this.contentStore.maxLimit : 0
   }
@@ -1815,25 +1918,104 @@ export class Stack {
   // countDocuments refuses $where, $near and $nearSphere. Fall back to the deprecated count, or to a find.
   private async countMatching(collection, filter): Promise<number> {
     if (!hasCountUnsafeOperator(filter)) {
-      return collection.countDocuments(filter)
+      return collection.countDocuments(filter, this.timeOptions())
     }
     if (typeof collection.count === 'function') {
-      return collection.count(filter)
+      return collection.count(filter, this.timeOptions())
     }
 
-    return (await collection.find(filter).project({ _id: 1 }).toArray()).length
+    return (await collection.find(filter, this.timeOptions()).project({ _id: 1 }).toArray()).length
   }
 
-  private assertSafeQuery(queryObject) {
-    if (this.contentStore.backwardCompatibility !== false) {
-      return
-    }
-    const forbidden = findForbiddenOperator(queryObject)
+  // Refuses a query object that a caller passed. The code operators are refused in every mode.
+  // With backwardCompatibility false the writing operators are refused too.
+  private assertSafeQuery(queryObject, inProcess = false) {
+    const strict = this.contentStore.backwardCompatibility === false
+    const forbidden = findForbiddenOperator(queryObject, 0, {
+      maxRegexLength: resolveLimit(this.contentStore, 'maxRegexLength'),
+      operators: strict ? undefined : CODE_OPERATORS,
+    })
     if (forbidden) {
+      if (forbidden.indexOf('regular expression') === 0 || forbidden.indexOf('$regex (') === 0) {
+        throw new Error(ErrorMessages.REGEX_TOO_LONG(resolveLimit(this.contentStore, 'maxRegexLength')))
+      }
       throw new Error(ErrorMessages.FORBIDDEN_QUERY_OPERATOR(forbidden))
     }
+    if (inProcess) {
+      // .queryReferences() filters in Node with sift. A regular expression there cannot be stopped by maxTimeMS.
+      // A $regex that is an array, an object or a number is refused in both modes: MongoDB refuses it, sift runs it.
+      // undefined and null passed before in the default mode (sift turned them into a pattern), so only strict mode refuses them.
+      if (hasInvalidRegexValue(queryObject, 0, strict)) {
+        throw new Error(ErrorMessages.INVALID_REGEX_VALUE)
+      }
+      const patterns = collectRegexPatterns(queryObject)
+      if (patterns.length > 0 && strict) {
+        // no shape check bounds the time in Node, so strict mode refuses every pattern unless the option is set.
+        // With the option the check below is a best effort filter.
+        if (this.contentStore.allowReferenceRegex !== true) {
+          throw new Error(ErrorMessages.REFERENCE_REGEX_NOT_ALLOWED)
+        }
+        const max = resolveLimit(this.contentStore, 'maxRegexLength')
+        if (patterns.some((pattern) => !isSafeRegexPattern(pattern, max))) {
+          throw new Error(ErrorMessages.UNSAFE_REFERENCE_REGEX(max))
+        }
+      } else if (patterns.length > 0 && !referenceRegexWarned) {
+        referenceRegexWarned = true
+        console.warn(WarningMessages.REFERENCE_REGEX_IN_PROCESS)
+      }
+    }
   }
 
+  // A caller query may not replace the content type or the locale of the scope. It is refused, not narrowed.
+  // Looks at the top level keys and inside $and, where a key means the same as at the top level. The same value as
+  // the scope is fine. Inside $or and $nor a key is one branch of a choice, the scope still applies around it.
+  private assertScopeKept(queryObject, scope, depth = 0) {
+    if (!queryObject || typeof queryObject !== 'object' || depth > MAX_QUERY_DEPTH) {
+      return
+    }
+    Object.keys(queryObject).forEach((key) => {
+      if ((key === '_content_type_uid' || key === 'locale') && !keepsScope(queryObject[key], scope[key])) {
+        throw new Error(ErrorMessages.SCOPE_REPLACED(key))
+      }
+      if (key === '$and' && Array.isArray(queryObject[key])) {
+        queryObject[key].forEach((item) => this.assertScopeKept(item, scope, depth + 1))
+      }
+    })
+  }
+
+  // refuses a reference depth that is not usable or is above maxReferenceDepth
+  private assertReferenceDepth(depth: number) {
+    const strict = this.contentStore.backwardCompatibility === false
+    const max = resolveLimit(this.contentStore, 'maxReferenceDepth')
+    if (typeof depth === 'number' && !Number.isNaN(depth) && !Number.isFinite(depth)) {
+      throw new Error(ErrorMessages.INVALID_REFERENCE_DEPTH(max))
+    }
+    if (Number.isNaN(depth) || (strict && (!Number.isInteger(depth) || depth < 0)) || (max > 0 && depth > max)) {
+      throw new Error(ErrorMessages.INVALID_REFERENCE_DEPTH(max))
+    }
+  }
+
+  // find, findOne, countDocuments and count take the time limit as an option
+  private timeOptions(extra: any = {}) {
+    const maxTime = resolveLimit(this.contentStore, 'maxTimeMS')
+
+    return (maxTime > 0) ? { ...extra, maxTimeMS: maxTime } : extra
+  }
+
+  // one warning at connect when a limit is not set, so a query from untrusted input can run without bound
+  private warnMissingLimits(dbConfig) {
+    const unset = ['maxTimeMS', 'maxReferenceResults', 'maxReferenceDepth', 'maxRegexLength']
+      .filter((name) => resolveLimit(dbConfig, name) === 0)
+    if (unset.length > 0) {
+      console.warn(WarningMessages.NO_LIMITS_SET(unset.join(', ')))
+    }
+  }
+
+  /**
+   * @private
+   * @method cleanup
+   * @summary Drops the per query state, so memory does not stack up
+   */
   private cleanup() {
     this.collection = null
     this.internal = null
@@ -1903,14 +2085,14 @@ export class Stack {
         .findOne({
           _content_type_uid: this.types.content_types,
           uid: this.q.content_type_uid,
-        }, {
+        }, this.timeOptions({
           projection: {
             _assets: 0,
             _content_type_uid: 0,
             _id: 0,
             _references: 0,
-          }
-        })
+          },
+        }))
     }
 
     this.cleanup()
@@ -1927,12 +2109,12 @@ export class Stack {
       .findOne({
         _content_type_uid: this.types.content_types,
         uid: contentTypeUid,
-      }, {
+      }, this.timeOptions({
         projection: {
           _assets: 1,
           _id: 0,
-        }
-      })
+        },
+      }))
 
     if (schema === null || schema[this.types.assets] !== 'object') {
       return
@@ -1957,7 +2139,7 @@ export class Stack {
         content_type_uid: this.types.assets,
         locale,
       }, this.collectionNames))
-      .find(assetFilter)
+      .find(assetFilter, this.timeOptions())
       .project({
         _content_type_uid: 0,
         _id: 0,
@@ -2111,7 +2293,6 @@ export class Stack {
   }
 
   private async bindLeftoverAssets(queries: IQuery, locale: string, pointerList: IShelf[]) {
-    // const contents = await readFile(getAssetsPath(locale) + '.json')
     const queriesSanitize = this.sanitizeQueryBucket(queries)
     if (queriesSanitize === null) {
       return
@@ -2120,7 +2301,7 @@ export class Stack {
       content_type_uid: this.types.assets,
       locale,
     }, this.collectionNames))
-    .find(queriesSanitize)
+    .find(queriesSanitize, this.timeOptions())
     .project({
       _content_type_uid: 0,
       _id: 0,
@@ -2210,7 +2391,7 @@ export class Stack {
         content_type_uid: this.types.content_types,
         locale,
       }, this.collectionNames))
-      .find(querySanitize)
+      .find(querySanitize, this.timeOptions())
       .project({
         _assets: 1,
         _id: 0,
@@ -2254,7 +2435,8 @@ export class Stack {
       // tslint:disable-next-line: forin
       for (const path in entryReferences) {
         const subStr = includePath.slice(0, path.length)
-        if (subStr === path) {
+        // the whole path, or a prefix that ends at a dot: path `author` is not a match for `author_bio`
+        if (subStr === path && (includePath.length === path.length || includePath.charAt(path.length) === '.')) {
           let subPath
           // Its the complete path!! Hurrah!
           if (path.length !== includePath.length) {
@@ -2313,7 +2495,7 @@ export class Stack {
         content_type_uid: 'entries',
         locale,
       }, this.collectionNames))
-      .find(sanitizeQuery)
+      .find(sanitizeQuery, this.timeOptions())
       .project({
         _content_type_uid: 0,
         _id: 0,
@@ -2459,7 +2641,7 @@ export class Stack {
         },
         this.collectionNames,
       ))
-      .find(ctFilter)
+      .find(ctFilter, this.timeOptions())
       .project({
         _assets: 1,
         _references: 1,

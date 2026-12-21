@@ -3,13 +3,17 @@
  * This file contains all user-facing messages for consistency and maintainability
  */
 export declare const ErrorMessages: {
-    readonly INVALID_MONGODB_URI: (uri: any) => string;
+    readonly INVALID_MONGODB_URI: "MongoDB connection URL must be a non empty string";
     readonly INVALID_BACKWARD_COMPATIBILITY: "contentStore.backwardCompatibility must be a boolean (true or false)";
     readonly INVALID_MAX_LIMIT: "contentStore.maxLimit must be a non negative integer (0 turns the cap off)";
+    readonly INVALID_ALLOW_REFERENCE_REGEX: "contentStore.allowReferenceRegex must be a boolean (true or false)";
+    readonly INVALID_ALLOW_UNSAFE_WHERE: "contentStore.allowUnsafeWhere must be a boolean (true or false)";
+    readonly INVALID_LIMIT_OPTION: (name: string) => string;
     readonly INVALID_DBNAME: "Content store dbName should be of type string and not empty";
     readonly INVALID_ASCENDING_PARAMS: "Invalid parameters for .ascending(). Expected a valid string field name";
     readonly INVALID_DESCENDING_PARAMS: "Invalid parameters for .descending(). Expected a valid string field name";
-    readonly INVALID_LANGUAGE_PARAMS: "Invalid parameters for .language(). Expected a valid language code string";
+    readonly INVALID_SORT_FIELD: "Invalid sort field. A field name must not start with $";
+    readonly INVALID_LANGUAGE_PARAMS: "Invalid parameters for .language(). Expected a language code of 1 to 64 letters, digits, - or _";
     readonly INVALID_AND_PARAMS: "Invalid parameters for .and(). Expected an array of query objects";
     readonly INVALID_OR_PARAMS: "Invalid parameters for .or(). Expected an array of query objects";
     readonly INVALID_LESSTHAN_PARAMS: "Invalid key or value parameters for .lessThan(). Expected a string key and a value";
@@ -24,9 +28,9 @@ export declare const ErrorMessages: {
     readonly MISSING_CONTENT_TYPE_UID: "Content type UID is required. Please provide a valid content type UID";
     readonly MISSING_CONTENT_TYPE_FOR_ENTRY: "Please call .contentType() before .entry()";
     readonly MISSING_CONTENT_TYPE_FOR_ENTRIES: "Please call .contentType() before .entries()";
-    readonly INVALID_LIMIT_VALUE: "Invalid value for .limit(). Expected a positive numeric value";
+    readonly INVALID_LIMIT_VALUE: "Invalid value for .limit(). Expected a non-negative integer";
     readonly LIMIT_ABOVE_MAXIMUM: (value: number, max: number) => string;
-    readonly INVALID_SKIP_VALUE: "Invalid value for .skip(). Expected a non-negative numeric value";
+    readonly INVALID_SKIP_VALUE: "Invalid value for .skip(). Expected a non-negative integer";
     readonly INVALID_ONLY_PARAMS: "Invalid field values for .only(). Expected a non-empty array of field names";
     readonly INVALID_EXCEPT_PARAMS: "Invalid field values for .except(). Expected a non-empty array of field names";
     readonly INVALID_REGEX_PARAMS: "Invalid field or pattern parameters for .regex(). Expected string values for both field and pattern";
@@ -34,10 +38,20 @@ export declare const ErrorMessages: {
     readonly INVALID_WHERE_PARAMS: "Invalid expression for .where(). Expected a valid expression or function";
     readonly INVALID_QUERY_REFERENCES_PARAMS: "Invalid query object for .queryReferences(). Expected a valid query object";
     readonly INVALID_INCLUDE_PARAMS: "Invalid reference field path for .include(). Expected a valid string or array of strings";
+    readonly INVALID_REFERENCE_DEPTH: (max: number) => string;
     readonly FORBIDDEN_QUERY_OPERATOR: (operator: string) => string;
+    readonly WHERE_NOT_ALLOWED: "The query operator $where is not allowed. .where() works only with contentStore.allowUnsafeWhere set to true, and never with request input";
+    readonly REGEX_TOO_LONG: (max: number) => string;
+    readonly SCOPE_REPLACED: (key: string) => string;
+    readonly UNSAFE_REFERENCE_REGEX: (max: number) => string;
+    readonly REFERENCE_REGEX_NOT_ALLOWED: ".queryReferences() runs regular expressions inside Node, where nothing can stop them, and no check of a pattern can make that safe. With backwardCompatibility false they are refused unless contentStore.allowReferenceRegex is true. Filter on the field with .query() or .regex() instead, MongoDB applies maxTimeMS to those";
+    readonly INVALID_REGEX_VALUE: "A $regex in .queryReferences() must be a string or a RegExp. MongoDB refuses any other value, such as an array";
+    readonly TOO_MANY_REFERENCE_RESULTS: (max: number) => string;
     readonly INVALID_QUERY: "Invalid query provided. Please ensure your query is properly formatted";
     readonly INVALID_QUERIES: "Invalid queries provided. Please ensure all queries are properly formatted";
 };
 export declare const WarningMessages: {
+    readonly NO_LIMITS_SET: (names: string) => string;
+    readonly REFERENCE_REGEX_IN_PROCESS: "datasync-mongodb-sdk: .queryReferences() runs a regular expression inside Node with no time limit. Use .query() or .regex() to filter on the database, or set backwardCompatibility to false to have them refused";
     readonly SLOW_INCLUDE_REFERENCES: ".includeReferences(...) is a relatively slow query. Consider limiting the depth or using .include() for specific references";
 };

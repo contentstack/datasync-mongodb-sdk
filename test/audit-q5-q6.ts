@@ -82,7 +82,7 @@ describe('Q5 more count cases', () => {
 
   test.each([false, true])('where().count() and where().includeCount() work when countDocuments refuses $where (noCount %p)', async (noCount) => {
     const db = new FakeDb(buildData(), { noCount })
-    const stack: any = Contentstack.Stack(cfg({ limit: 5 }), db)
+    const stack: any = Contentstack.Stack(cfg({ limit: 5, allowUnsafeWhere: true }), db)
     const res: any = await stack.contentType('author').entries().where('this.uid == "a1" || this.uid == "a2"').count()
     expect(res.count).toBe(2)
     const inc: any = await stack.contentType('author').entries().where('this.uid == "a1"').includeCount().find()

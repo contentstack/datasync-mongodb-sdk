@@ -74,8 +74,8 @@ export class FakeDb {
     }
 
     return {
-      find(filter: any = {}) {
-        const call = log({ collection: name, method: 'find', filter })
+      find(filter: any = {}, options?: any) {
+        const call = log({ collection: name, method: 'find', filter, options })
         let sortSpec
         let projection
         let lim
@@ -116,16 +116,16 @@ export class FakeDb {
         const doc = rows().find(sift(filter))
         return Promise.resolve(doc ? applyProjection(doc, options.projection) : null)
       },
-      countDocuments(filter: any = {}) {
-        log({ collection: name, method: 'countDocuments', filter })
+      countDocuments(filter: any = {}, options?: any) {
+        log({ collection: name, method: 'countDocuments', filter, options })
         if (db.opts.rejectCountOperators && COUNT_REFUSED.test(JSON.stringify(filter))) {
           return Promise.reject(new Error('$where, $near, and $nearSphere are not allowed in this context'))
         }
         return Promise.resolve(rows().filter(sift(filter)).length)
       },
       ...(db.opts.noCount ? {} : {
-        count(filter: any = {}) {
-          log({ collection: name, method: 'count', filter })
+        count(filter: any = {}, options?: any) {
+          log({ collection: name, method: 'count', filter, options })
           return Promise.resolve(rows().filter(sift(filter)).length)
         },
       }),

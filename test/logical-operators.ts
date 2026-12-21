@@ -112,12 +112,11 @@ describe('# Logical Operator Querying', () => {
         .and([{no: 1}])
         .and([{_content_type_uid: 'blogs'}])
         .find()
-        .then((result: any) => {
-          itemPropertyChecks(result)
-          expect(result.content_type_uid).toEqual('blog')
-          expect(result.entries).toHaveLength(0)
-        }).catch((error) => {
-          expect(error).toBeNull()
+        .then(() => {
+          throw new Error('the scope was replaced without an error')
+        }, (error) => {
+          // SDK-2: naming another content type in the conjunction is refused, it used to return nothing
+          expect(error.message).toContain('cannot replace the content type')
         })
     })
 
